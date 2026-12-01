@@ -17,6 +17,7 @@ use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
 use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
+use crate::platform_impl::wayland::dnd::SeatDrop;
 use crate::platform_impl::wayland::state::WinitState;
 
 mod keyboard;
@@ -202,10 +203,13 @@ impl SeatHandler for WinitState {
     fn new_seat(
         &mut self,
         _connection: &Connection,
-        _queue_handle: &QueueHandle<Self>,
+        queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
         self.seats.insert(seat.id(), WinitSeatState::new());
+        if let Some(manager) = &self.data_device_manager {
+            self.data_devices.insert(seat.id(), SeatDrop::new(manager, queue_handle, &seat));
+        }
     }
 
     fn remove_seat(
@@ -215,6 +219,7 @@ impl SeatHandler for WinitState {
         seat: WlSeat,
     ) {
         let _ = self.seats.remove(&seat.id());
+        self.remove_seat_drop(&seat.id());
         self.on_keyboard_destroy(&seat.id());
     }
 }

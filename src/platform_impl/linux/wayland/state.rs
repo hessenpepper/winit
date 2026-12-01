@@ -23,6 +23,9 @@ use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use sctk::data_device_manager::DataDeviceManagerState;
+
+use crate::platform_impl::wayland::dnd::{Claims, SeatDrop, SeatDrops};
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
@@ -80,6 +83,17 @@ pub struct WinitState {
 
     /// Currently present cursor surfaces.
     pub pointer_surfaces: AHashMap<ObjectId, Arc<ThemedPointer<WinitPointerData>>>,
+
+    /// The data device manager, for files dropped on windows; `None` when the compositor has none.
+    pub data_device_manager: Option<DataDeviceManagerState>,
+
+    /// Each seat's data device and the drag over our windows.
+    pub data_devices: SeatDrops,
+
+    /// The seat whose drag or drop holds each window's file events.
+    ///
+    /// Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    pub drop_claims: Claims<ObjectId>,
 
     /// The state of the text input on the client.
     pub text_input_state: Option<TextInputState>,
@@ -143,9 +157,21 @@ impl WinitState {
 
         let seat_state = SeatState::new(globals, queue_handle);
 
+        let data_device_manager = match DataDeviceManagerState::bind(globals, queue_handle) {
+            Ok(manager) => Some(manager),
+            Err(e) => {
+                tracing::warn!("Data device manager not available, ignoring file drops: {e:?}");
+                None
+            },
+        };
+
         let mut seats = AHashMap::default();
+        let mut data_devices = SeatDrops::default();
         for seat in seat_state.seats() {
             seats.insert(seat.id(), WinitSeatState::new());
+            if let Some(manager) = &data_device_manager {
+                data_devices.insert(seat.id(), SeatDrop::new(manager, queue_handle, &seat));
+            }
         }
 
         let (viewporter_state, fractional_scaling_manager) =
@@ -179,6 +205,9 @@ impl WinitState {
             kwin_blur_manager: KWinBlurManager::new(globals, queue_handle).ok(),
 
             seats,
+            data_device_manager,
+            data_devices,
+            drop_claims: Claims::default(),
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
 
             relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
