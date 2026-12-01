@@ -10,12 +10,20 @@
 //! - a selection offer at once (the clipboard is not read through this device);
 //! - the drag's offer at the next `enter`, at `leave` unless it was dropped, and, once dropped, when
 //!   the drop is concluded ([`Offers::concluded`], called by the glue's `destroy`);
-//! - every offer when the seat is removed ([`Offers::clear`]).
+//! - every offer when the seat's `SeatDrop` is dropped, at its removal or replacement
+//!   ([`Offers::clear`]);
+//! - an offer announced by a device that is not the seat's current one, at once ([`untracked`]):
+//!   the seat has no `SeatDrop` (an event queued before its removal), or its `SeatDrop` holds
+//!   another device (an event queued before the seat's replacement).
 //!
-//! Each offer given up is destroyed ([`track`]). Held by `many_cycles_leave_nothing_behind` (the
-//! table) and `ended_offers_free_their_data` (real proxies over a fake compositor).
+//! [`route`] decides which: an event goes to the seat's offers only from the device its `SeatDrop`
+//! holds, compared by proxy. Each offer given up is destroyed ([`track`]). Held by
+//! `many_cycles_leave_nothing_behind` (the table), `ended_offers_free_their_data` (real proxies
+//! over a fake compositor), `a_dropped_or_removed_seats_offers_free_their_data` and
+//! `a_replaced_devices_queued_events_reach_nothing`, the last three through [`route`].
 //!
-//! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+//! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30; last changed by
+//! claude-opus-5-5 (medium effort, sp-worker), 2026-11-30.
 
 use std::sync::Mutex;
 
@@ -24,6 +32,8 @@ use sctk::reexports::client::protocol::wl_data_device::{self, WlDataDevice};
 use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
 use sctk::reexports::client::protocol::wl_data_offer::{self, WlDataOffer};
 use sctk::reexports::client::{Proxy, WEnum};
+
+use super::SeatDrops;
 
 /// The data device's user data: its seat, by id.
 #[derive(Debug)]
@@ -183,6 +193,40 @@ pub fn destroy_all(ended: Vec<WlDataOffer>) {
     }
 }
 
+/// One `wl_data_device` event of a seat whose offers are no longer kept: an offer it announces is
+/// destroyed at once, since nothing else would.
+pub fn untracked(event: &wl_data_device::Event) {
+    if let wl_data_device::Event::DataOffer { id } = event {
+        id.destroy();
+    }
+}
+
+/// Routes one event of `device`, a data device of `seat`. When `device` is the one the seat's
+/// `SeatDrop` holds (compared by proxy, so a replaced device under the same seat is another), its
+/// offers are kept up to date ([`track`]) and `true` asks the machine to decide. Otherwise the
+/// event reaches nothing of the seat's, an offer it announces is destroyed ([`untracked`]), and
+/// `false` is returned. Held by `a_replaced_devices_queued_events_reach_nothing` and
+/// `a_dropped_or_removed_seats_offers_free_their_data`.
+///
+/// Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+pub fn route(
+    drops: &mut SeatDrops,
+    seat: &ObjectId,
+    device: &WlDataDevice,
+    event: &wl_data_device::Event,
+) -> bool {
+    match drops.get_mut(seat) {
+        Some(seat_drop) if seat_drop.device.0 == *device => {
+            track(&mut seat_drop.offers, event);
+            true
+        },
+        _ => {
+            untracked(event);
+            false
+        },
+    }
+}
+
 /// Keeps `offers` up to date with one `wl_data_device` event, destroying the offers it ends.
 pub fn track(offers: &mut Offers<WlDataOffer>, event: &wl_data_device::Event) {
     let ended = match event {
@@ -287,13 +331,39 @@ mod tests {
         assert_eq!(offers.drag().map(|drag| drag.serial), Some(1));
     }
 
-    /// A client over one end of a socket, with a fake compositor writing on the other.
+    /// A client over one end of a socket, with a fake compositor writing on the other. Its seats'
+    /// `SeatDrop`s get the device's events through [`route`], as the glue's do.
     #[derive(Default)]
     struct Probe {
-        offers: Offers<WlDataOffer>,
+        drops: SeatDrops,
         /// Each announced offer's user data, held weakly.
         data: Vec<Weak<dyn ObjectData>>,
         leaves: usize,
+        /// The events [`route`] passed on for the machine to decide, by device.
+        decided: Vec<(ObjectId, u16)>,
+    }
+
+    impl Probe {
+        fn offers(&mut self, seat: &WlSeat) -> &mut Offers<WlDataOffer> {
+            &mut self.drops.get_mut(&seat.id()).unwrap().offers
+        }
+
+        /// Installs `device` as the seat's, dropping the `SeatDrop` it replaces.
+        fn install(&mut self, seat: &WlSeat, device: Option<Device>) {
+            let new = device.map(|device| super::super::SeatDrop {
+                device,
+                offers: Offers::default(),
+                machine: Default::default(),
+                readers: Default::default(),
+            });
+            super::super::machine::replace_seat(
+                self,
+                |probe| &mut probe.drops,
+                &seat.id(),
+                new,
+                |_, old| drop(old),
+            );
+        }
     }
 
     impl Dispatch<WlDataDevice, DeviceData> for Probe {
@@ -303,9 +373,9 @@ mod tests {
 
         fn event(
             state: &mut Self,
-            _: &WlDataDevice,
+            device: &WlDataDevice,
             event: wl_data_device::Event,
-            _: &DeviceData,
+            data: &DeviceData,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
@@ -315,7 +385,9 @@ mod tests {
             if let wl_data_device::Event::Leave = &event {
                 state.leaves += 1;
             }
-            track(&mut state.offers, &event);
+            if route(&mut state.drops, &data.seat, device, &event) {
+                state.decided.push((device.id(), event.opcode()));
+            }
         }
     }
 
@@ -392,11 +464,21 @@ mod tests {
         words
     }
 
-    #[test]
-    fn ended_offers_free_their_data() {
-        let (client, mut server) = UnixStream::pair().unwrap();
+    /// A client with a seat's data device over a fake compositor.
+    struct Client {
+        server: UnixStream,
+        conn: Connection,
+        queue: sctk::reexports::client::EventQueue<Probe>,
+        seat: WlSeat,
+        manager: WlDataDeviceManager,
+        device: Device,
+        surface: WlSurface,
+    }
+
+    fn client() -> Client {
+        let (client, server) = UnixStream::pair().unwrap();
         let conn = Connection::from_socket(client).unwrap();
-        let mut queue = conn.new_event_queue::<Probe>();
+        let queue = conn.new_event_queue::<Probe>();
         let qh = queue.handle();
         let registry = conn.display().get_registry(&qh, ());
         let seat: WlSeat = registry.bind(1, 1, &qh, ());
@@ -405,8 +487,21 @@ mod tests {
         let surface = compositor.create_surface(&qh, ());
         let device = Device(manager.get_data_device(&seat, &qh, DeviceData { seat: seat.id() }));
         conn.flush().unwrap();
+        Client { server, conn, queue, seat, manager, device, surface }
+    }
+
+    /// Whether each announced offer's data is still held.
+    fn alive(probe: &Probe) -> usize {
+        probe.data.iter().filter(|data| data.upgrade().is_some()).count()
+    }
+
+    #[test]
+    fn ended_offers_free_their_data() {
+        let Client { mut server, mut queue, seat, device, surface, .. } = client();
         let device_id = device.0.id().protocol_id();
         let surface_id = surface.id().protocol_id();
+        let mut probe = Probe::default();
+        probe.install(&seat, Some(device));
 
         // Drags that enter and leave, selections, and drops that leave and are concluded.
         const CYCLES: u32 = 50;
@@ -430,21 +525,104 @@ mod tests {
         }
         server.write_all(&out).unwrap();
 
-        let mut probe = Probe::default();
         while probe.leaves < 3 * CYCLES as usize {
             queue.blocking_dispatch(&mut probe).unwrap();
         }
         assert_eq!(probe.data.len(), 3 * CYCLES as usize);
-        let alive =
-            |probe: &Probe| probe.data.iter().filter(|data| data.upgrade().is_some()).count();
         // Only the last drop's offer is still held, waiting for the drop code to conclude it.
         assert_eq!(alive(&probe), 1, "offers whose data outlived them");
-        let dropped = probe.offers.drag().map(|drag| drag.offer.clone()).unwrap();
+        let offers = probe.offers(&seat);
+        let dropped = offers.drag().map(|drag| drag.offer.clone()).unwrap();
         assert_eq!(dropped.data::<OfferData>().unwrap().mime_types(), ["text/uri-list"]);
-        destroy_all(probe.offers.concluded(&dropped).into_iter().collect());
+        destroy_all(offers.concluded(&dropped).into_iter().collect());
         drop(dropped);
-        assert!(probe.offers.is_empty());
+        assert!(probe.offers(&seat).is_empty());
         let alive = alive(&probe);
         assert_eq!(alive, 0, "offers whose data outlived them");
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_dropped_or_removed_seats_offers_free_their_data() {
+        let Client { mut server, mut queue, seat, device, surface, .. } = client();
+        let device_id = device.0.id().protocol_id();
+        let surface_id = surface.id().protocol_id();
+        // Offers announced to the seat while it has no `SeatDrop`, and named by its events.
+        let mut probe = Probe::default();
+        let mut out = Vec::new();
+        event(&mut out, device_id, 0, &[0xff00_0000]);
+        event(&mut out, device_id, 1, &[1, surface_id, 0, 0, 0xff00_0000]);
+        event(&mut out, device_id, 0, &[0xff00_0001]);
+        event(&mut out, device_id, 5, &[0xff00_0001]);
+        server.write_all(&out).unwrap();
+        while probe.data.len() < 2 {
+            queue.blocking_dispatch(&mut probe).unwrap();
+        }
+        assert_eq!(alive(&probe), 0, "offers announced to a removed seat");
+        assert_eq!(probe.decided, []);
+
+        // A dropped drag's offer, not yet concluded, and an announced offer never named.
+        probe.install(&seat, Some(device));
+        let mut out = Vec::new();
+        event(&mut out, device_id, 0, &[0xff00_0002]);
+        event(&mut out, device_id, 1, &[2, surface_id, 0, 0, 0xff00_0002]);
+        event(&mut out, device_id, 4, &[]);
+        event(&mut out, device_id, 0, &[0xff00_0003]);
+        server.write_all(&out).unwrap();
+        while probe.data.len() < 4 {
+            queue.blocking_dispatch(&mut probe).unwrap();
+        }
+        assert_eq!(alive(&probe), 2);
+        // The seat is removed: its `SeatDrop` is dropped holding both.
+        probe.install(&seat, None);
+        assert!(probe.drops.is_empty());
+        assert_eq!(alive(&probe), 0, "offers the dropped seat held");
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_replaced_devices_queued_events_reach_nothing() {
+        let Client { mut server, conn, mut queue, seat, manager, device, surface } = client();
+        let qh = queue.handle();
+        let surface_id = surface.id().protocol_id();
+        let a = device.0.clone();
+        let mut probe = Probe::default();
+        probe.install(&seat, Some(device));
+        // The seat's replacement device, for the same seat.
+        let b = Device(manager.get_data_device(&seat, &qh, DeviceData { seat: seat.id() }));
+        let b_proxy = b.0.clone();
+        conn.flush().unwrap();
+        let (a_id, b_id) = (a.id().protocol_id(), b.0.id().protocol_id());
+
+        // A announces offers and enters, B does too, then A again, leaving and dropping.
+        let mut out = Vec::new();
+        event(&mut out, a_id, 0, &[0xff00_0000]);
+        event(&mut out, a_id, 1, &[1, surface_id, 0, 0, 0xff00_0000]);
+        event(&mut out, b_id, 0, &[0xff00_0001]);
+        event(&mut out, b_id, 1, &[2, surface_id, 0, 0, 0xff00_0001]);
+        event(&mut out, a_id, 0, &[0xff00_0002]);
+        event(&mut out, a_id, 1, &[3, surface_id, 0, 0, 0xff00_0002]);
+        event(&mut out, a_id, 3, &[4, 0, 0]);
+        event(&mut out, a_id, 4, &[]);
+        event(&mut out, a_id, 2, &[]);
+        server.write_all(&out).unwrap();
+        // All of it is queued before the seat is replaced.
+        while queue.prepare_read().unwrap().read().unwrap() < 9 {}
+
+        // The seat is replaced (as `new_seat` does): A's `SeatDrop` is dropped, A released.
+        probe.install(&seat, Some(b));
+        conn.flush().unwrap();
+        queue.dispatch_pending(&mut probe).unwrap();
+
+        // A's queued events were dispatched, and reached nothing of the seat's.
+        assert_eq!(probe.data.len(), 3, "A's queued events were not dispatched");
+        assert_eq!(probe.decided, [(b_proxy.id(), 0), (b_proxy.id(), 1)]);
+        // B's drag is its own offer, entered with its serial; A's offers are destroyed.
+        let drag = probe.offers(&seat).drag().map(|drag| (drag.offer.clone(), drag.serial));
+        let (offer, serial) = drag.unwrap();
+        assert_eq!((offer.id().protocol_id(), serial), (0xff00_0001, 2));
+        drop(offer);
+        assert_eq!(alive(&probe), 1, "A's offers outlived it");
+        assert!(probe.data[1].upgrade().is_some(), "B's offer was destroyed");
     }
 }

@@ -207,9 +207,12 @@ impl SeatHandler for WinitState {
         seat: WlSeat,
     ) {
         self.seats.insert(seat.id(), WinitSeatState::new());
-        if let Some(manager) = &self.data_device_manager {
-            self.data_devices.insert(seat.id(), SeatDrop::new(manager, queue_handle, &seat));
-        }
+        // A seat announced again under the same id: its earlier drag, drop and offers end first.
+        let seat_drop = self
+            .data_device_manager
+            .as_ref()
+            .map(|manager| SeatDrop::new(manager, queue_handle, &seat));
+        self.replace_seat_drop(&seat.id(), seat_drop);
     }
 
     fn remove_seat(
@@ -219,7 +222,7 @@ impl SeatHandler for WinitState {
         seat: WlSeat,
     ) {
         let _ = self.seats.remove(&seat.id());
-        self.remove_seat_drop(&seat.id());
+        self.replace_seat_drop(&seat.id(), None);
         self.on_keyboard_destroy(&seat.id());
     }
 }

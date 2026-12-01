@@ -16,21 +16,26 @@
 //!   concluded.
 //! - Enter reads the list and sends `HoveredFile` per path; a leave without a drop sends
 //!   `HoveredFileCancelled` only when `HoveredFile` was sent. A hover read that fails, times out or
-//!   ends with the window gone cancels the offer (its drop is refused).
+//!   ends with the window gone or the offer no longer the seat's cancels the drag (its drop is
+//!   refused) and gives up its window, so another seat may take it before this drag leaves.
 //! - A drop is taken only for the seat's current offer, the one that entered, with exactly copy as
-//!   its selected action; it reads the list again and sends `DroppedFile` per path, then finishes and
+//!   its selected action, and only when its hover read, if still running, is not past its deadline
+//!   (a timeout not yet dispatched still refuses the drop); it reads the list again and sends `DroppedFile` per path, then finishes and
 //!   destroys the offer. When `HoveredFile` was not yet sent for the drag, the dropped paths are sent
 //!   as hovered first, so `HoveredFile` always precedes `DroppedFile`.
 //! - A refused, failed, timed-out or empty drop sends no `DroppedFile`, destroys the offer without
 //!   finishing it, and sends `HoveredFileCancelled` when `HoveredFile` was sent.
 //! - After each read, the window and the offer are looked up again: a window closed or replaced
 //!   meanwhile gets no events and its offer is destroyed, never finished; an offer that is no longer
-//!   the seat's current one is neither finished nor destroyed, and its drop is cancelled.
+//!   the seat's current one gets no request at all (no answer, finish or destroy), and its hover or
+//!   drop is cancelled.
 //! - Events never reorder: a drag entering while an earlier drop's read is pending ends that drop
 //!   first, with what its pipe already holds (its `DroppedFile`s, or `HoveredFileCancelled`), and
 //!   only then starts the new drag. The seat's offer table has destroyed the earlier offer by then,
 //!   so it is neither finished nor destroyed again.
 //! - A read that completes after its drag has ended is ignored (reads are matched by [`ReadId`]).
+//! - A seat removed or replaced ends its drag and drop first ([`replace_seat`]): its hover is
+//!   cancelled, its windows given up, and its offers destroyed only while still current.
 //!
 //! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30; last changed by
 //! claude-opus-5-5 (medium effort, sp-worker), 2026-11-30.
@@ -147,8 +152,9 @@ pub trait Port {
     /// Starts reading `offer`'s `text/uri-list`, to end in [`Machine::read_done`] with `read`;
     /// `false` when it could not start.
     fn start_read(&mut self, offer: &Self::Offer, read: ReadId) -> bool;
-    /// Ends `read` and drops it.
-    fn stop_read(&mut self, read: ReadId);
+    /// Ends `read` and drops it: `true` when its deadline had passed (its timeout not yet
+    /// dispatched), so that what it read must not be taken.
+    fn stop_read(&mut self, read: ReadId) -> bool;
     /// Ends `read` without waiting: the paths when what the pipe holds now reaches the end of the
     /// list before the read's deadline, else `None`.
     fn drain_read(&mut self, read: ReadId) -> Option<Vec<PathBuf>>;
@@ -184,7 +190,7 @@ struct Drag<O, W> {
     window: Option<W>,
     /// The offer was answered with `text/uri-list` and copy, and not cancelled since.
     accepted: bool,
-    /// The drag holds its window's claim.
+    /// The drag holds its window's claim. Given up when its hover read fails or is cancelled.
     claimed: bool,
     /// `HoveredFile` was sent.
     hovered: bool,
@@ -271,18 +277,22 @@ impl<O: Clone + PartialEq, W: Clone> Machine<O, W> {
     pub fn motion<P: Port<Offer = O, Window = W>>(&mut self, _port: &mut P) {}
 
     /// The drag was dropped: taken when the seat's current offer is still the drag's, with copy
-    /// selected ([`drop_allowed`]).
+    /// selected ([`drop_allowed`]), and its hover read, if still running, is within its deadline.
+    /// A refused drop destroys the offer only while it is still the seat's current one.
     pub fn drop<P: Port<Offer = O, Window = W>>(&mut self, port: &mut P) {
         let Some(drag) = self.drag.take() else { return };
+        let expired = drag.read.is_some_and(|read| port.stop_read(read));
         let current = port.current_offer();
+        let live = current.as_ref().is_some_and(|(current, _)| *current == drag.offer);
         let copy = drop_allowed(current.as_ref(), &drag.offer);
-        if let Some(read) = drag.read {
-            port.stop_read(read);
-        }
-        let window =
-            drag.window.clone().filter(|window| drag.accepted && copy && port.window_open(window));
+        let window = drag
+            .window
+            .clone()
+            .filter(|window| drag.accepted && !expired && copy && port.window_open(window));
         let Some(window) = window else {
-            port.destroy(&drag.offer);
+            if live {
+                port.destroy(&drag.offer);
+            }
             if let Some(window) = &drag.window {
                 if drag.hovered {
                     send_if_open(port, window, FileEvent::HoverCancelled);
@@ -312,14 +322,15 @@ impl<O: Clone + PartialEq, W: Clone> Machine<O, W> {
     ) {
         if self.dropping.as_ref().is_some_and(|dropping| dropping.read == read) {
             let dropping = self.dropping.take().expect("checked above");
-            let alive = port.current_offer().is_some_and(|(current, _)| current == dropping.offer);
+            let alive = is_current(port, &dropping.offer);
             let paths = if alive { paths } else { None };
             conclude(port, dropping, paths, alive);
             return;
         }
         let Some(drag) = self.drag.as_mut().filter(|drag| drag.read == Some(read)) else { return };
         drag.read = None;
-        let window = drag.window.clone().filter(|window| port.window_open(window));
+        let live = is_current(port, &drag.offer);
+        let window = drag.window.clone().filter(|window| live && port.window_open(window));
         match (paths, window) {
             (Some(paths), Some(window)) => {
                 drag.hovered = !paths.is_empty();
@@ -328,25 +339,73 @@ impl<O: Clone + PartialEq, W: Clone> Machine<O, W> {
                 }
             },
             _ => {
-                // Failed, timed out, or the window is gone: the offer is cancelled and its drop
-                // will be refused.
+                // Failed, timed out, the window is gone or the offer is no longer the seat's: the
+                // drag is cancelled, its drop will be refused, and its window is given up for
+                // another seat. `HoveredFile` was not sent (only this read sends it), so nothing
+                // of this drag's can follow another seat's events on the window. A stale offer
+                // gets no request.
                 drag.accepted = false;
-                port.answer(&drag.offer, false);
+                if live {
+                    port.answer(&drag.offer, false);
+                }
+                if drag.claimed {
+                    drag.claimed = false;
+                    if let Some(window) = &drag.window {
+                        port.release(window);
+                    }
+                }
             },
         }
     }
 
-    /// The seat is gone: its drag and its drop end, and their offers are destroyed.
+    /// The seat is gone or replaced: its drag and its drop end, and their offers are destroyed
+    /// while still the seat's current one ([`is_current`]); an offer no longer current gets no
+    /// request, and is the offer table's to destroy. Held by `a_removed_seat_ends_its_drag_and_drop`
+    /// and `a_removed_seat_sends_no_request_to_a_stale_offer`.
     pub fn seat_removed<P: Port<Offer = O, Window = W>>(&mut self, port: &mut P) {
         if let Some(dropping) = self.dropping.take() {
             port.stop_read(dropping.read);
-            conclude(port, dropping, None, true);
+            let alive = is_current(port, &dropping.offer);
+            conclude(port, dropping, None, alive);
         }
         if let Some(drag) = self.drag.take() {
-            port.destroy(&drag.offer);
+            if is_current(port, &drag.offer) {
+                port.destroy(&drag.offer);
+            }
             end_drag(port, drag);
         }
     }
+}
+
+/// Installs `new` as `seat`'s entry of the map `map` picks out of `state` (`None` when the seat is
+/// removed), after ending the entry it replaces with `end`. `end` runs while the map holds no entry
+/// for the seat, so the old drag and drop end (their hover cancelled, their windows' claims given
+/// up) before anything of the new one exists, and the old entry is dropped when `end` returns.
+/// Held by `a_replaced_seat_ends_its_drag_and_drop_before_the_new_one_is_installed`.
+///
+/// Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+pub fn replace_seat<St, K: Eq + std::hash::Hash + Clone, S>(
+    state: &mut St,
+    map: fn(&mut St) -> &mut AHashMap<K, S>,
+    seat: &K,
+    new: Option<S>,
+    end: impl FnOnce(&mut St, S),
+) {
+    if let Some(old) = map(state).remove(seat) {
+        end(state, old);
+    }
+    if let Some(new) = new {
+        map(state).insert(seat.clone(), new);
+    }
+}
+
+/// Whether `offer` is still the seat's current drag offer. Every decision after a read (hover and
+/// drop completion), at a drop and at the seat's removal asks this before taking the read or
+/// sending the offer a request. It asks identity only, never the selected action: a hover read may
+/// end before the compositor selects copy (held by
+/// `a_hover_read_ending_before_copy_is_selected_is_taken`).
+fn is_current<P: Port>(port: &mut P, offer: &P::Offer) -> bool {
+    port.current_offer().is_some_and(|(current, _)| current == *offer)
 }
 
 /// Ends a drag without a drop: stops its read, cancels its hover and gives up its window. Its offer
@@ -418,6 +477,11 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use calloop::EventLoop;
+
+    use crate::platform_impl::wayland::dnd::read::{self, Readers};
 
     /// Every request and event of every seat, in order. Windows are by their id's number.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +526,10 @@ mod tests {
         drained: Option<Vec<PathBuf>>,
         /// `start_read` fails.
         no_reads: bool,
+        /// Every read stopped is past its deadline, unless it is in `readers`.
+        expired: bool,
+        /// Real reads, stopped through the glue's own [`Readers::stop`].
+        readers: Readers<()>,
     }
 
     impl Fake {
@@ -470,7 +538,15 @@ mod tests {
         }
 
         fn on(world: Rc<RefCell<World>>, seat: u32) -> Self {
-            Self { world, seat, current: None, drained: None, no_reads: false }
+            Self {
+                world,
+                seat,
+                current: None,
+                drained: None,
+                no_reads: false,
+                expired: false,
+                readers: Readers::default(),
+            }
         }
 
         /// Another seat on the same windows.
@@ -507,6 +583,15 @@ mod tests {
             self.world.borrow_mut().requests.remove(&WindowId::from(n));
         }
 
+        /// Whether another seat could take window `n` now (the probe gives it back at once).
+        fn free(&self, n: u64) -> bool {
+            let mut world = self.world.borrow_mut();
+            let (id, probe) = (WindowId::from(n), u32::MAX);
+            let free = world.claims.claim(id, &probe);
+            world.claims.release(id, &probe);
+            free
+        }
+
         fn calls(&self) -> Vec<Call> {
             self.world.borrow().calls.clone()
         }
@@ -531,8 +616,13 @@ mod tests {
             self.push(StartRead(*offer, read));
             !self.no_reads
         }
-        fn stop_read(&mut self, read: ReadId) {
+        fn stop_read(&mut self, read: ReadId) -> bool {
             self.push(StopRead(read));
+            if self.readers.contains(read) {
+                self.readers.stop(read)
+            } else {
+                self.expired
+            }
         }
         fn drain_read(&mut self, read: ReadId) -> Option<Vec<PathBuf>> {
             self.push(DrainRead(read));
@@ -579,7 +669,8 @@ mod tests {
     /// A version 3 `text/uri-list` offer enters window `window`; as the offer table does, it becomes the
     /// seat's current offer, with copy selected (the action winit asks for).
     fn enter(m: &mut M, f: &mut Fake, offer: u32, window: u64) {
-        let entered = found(f, offer, window, &[URI_LIST], 3);
+        // The literal protocol value, not `URI_LIST`, so a wrong constant fails here.
+        let entered = found(f, offer, window, &["text/uri-list"], 3);
         f.current = Some((offer, DndAction::Copy));
         m.enter(f, Some(entered));
     }
@@ -667,19 +758,27 @@ mod tests {
 
     #[test]
     fn a_drop_is_taken_only_for_the_same_offer_with_copy_selected() {
+        // The same offer with another action: refused, and the offer, still the seat's, destroyed.
         let refused = [
-            Some((1, DndAction::Move)),
-            Some((1, DndAction::Ask)),
-            Some((1, DndAction::empty())),
-            Some((1, DndAction::Copy | DndAction::Move)),
-            Some((2, DndAction::Copy)),
-            None,
+            DndAction::Move,
+            DndAction::Ask,
+            DndAction::empty(),
+            DndAction::Copy | DndAction::Move,
         ];
-        for current in refused {
+        for action in refused {
+            let (mut m, mut f) = hovering();
+            f.current = Some((1, action));
+            m.drop(&mut f);
+            assert_eq!(f.calls(), [Destroy(1), Send(7, HoverCancelled)], "{action:?}");
+            assert!(f.free(7), "{action:?}");
+        }
+        // Another offer, or none: refused, and the stale offer gets no request.
+        for current in [Some((2, DndAction::Copy)), None] {
             let (mut m, mut f) = hovering();
             f.current = current;
             m.drop(&mut f);
-            assert_eq!(f.calls(), [Destroy(1), Send(7, HoverCancelled)], "{current:?}");
+            assert_eq!(f.calls(), [Send(7, HoverCancelled)], "{current:?}");
+            assert!(f.free(7), "{current:?}");
         }
         let (mut m, mut f) = hovering();
         f.current = Some((1, DndAction::Copy));
@@ -717,20 +816,41 @@ mod tests {
         f.no_reads = true;
         enter(&mut m, &mut f, 1, 7);
         // A read at drop would start now, but the offer was refused.
+        // Its window is free for another seat at once.
+        assert!(f.free(7));
         f.no_reads = false;
         m.drop(&mut f);
         assert_eq!(f.calls(), [StartRead(1, 1), Answer(1, false), Destroy(1)]);
     }
 
     #[test]
-    fn a_hover_read_ending_on_a_closed_window_cancels_the_offer_and_sends_nothing() {
-        for paths in [some(&["/a"]), None] {
-            let (mut m, mut f) = (M::default(), Fake::new());
-            enter(&mut m, &mut f, 1, 7);
-            f.close(7);
-            m.read_done(&mut f, 1, paths);
-            m.leave(&mut f);
-            assert_eq!(f.calls(), [StartRead(1, 1), Answer(1, true), Answer(1, false)]);
+    fn a_hover_read_ending_on_a_closed_or_replaced_window_cancels_the_offer_and_sends_nothing() {
+        type Change = fn(&Fake, u64);
+        let changes: [Change; 2] = [Fake::close, Fake::replace];
+        for change in changes {
+            for paths in [some(&["/a"]), None] {
+                let (mut m, mut f) = (M::default(), Fake::new());
+                enter(&mut m, &mut f, 1, 7);
+                change(&f, 7);
+                m.read_done(&mut f, 1, paths);
+                // The window is given up at once, before the drag leaves.
+                assert!(f.free(7));
+                // Another seat takes the window now under id 7, while this drag is still on.
+                let (mut n, mut g) = (M::default(), f.other_seat());
+                enter(&mut n, &mut g, 2, 7);
+                m.leave(&mut f);
+                assert!(!f.free(7), "this seat's leave gave up the other seat's window");
+                assert_eq!(
+                    f.calls(),
+                    [
+                        StartRead(1, 1),
+                        Answer(1, true),
+                        Answer(1, false),
+                        StartRead(2, 1),
+                        Answer(2, true)
+                    ]
+                );
+            }
         }
     }
 
@@ -771,11 +891,13 @@ mod tests {
             change(&f, 7);
             m.read_done(&mut f, 2, some(&["/a"]));
             assert_eq!(f.calls(), [StartRead(1, 2), Destroy(1)]);
+            assert!(f.free(7));
             // Before the drop.
             let (mut m, mut f) = hovering();
             change(&f, 7);
             m.drop(&mut f);
             assert_eq!(f.calls(), [Destroy(1)]);
+            assert!(f.free(7));
         }
     }
 
@@ -787,6 +909,7 @@ mod tests {
             f.current = current;
             m.read_done(&mut f, 2, some(&["/a"]));
             assert_eq!(f.calls(), [StartRead(1, 2), Send(7, HoverCancelled)], "{current:?}");
+            assert!(f.free(7), "{current:?}");
         }
     }
 
@@ -842,7 +965,7 @@ mod tests {
     fn versions_1_and_2_are_refused() {
         for version in [1, 2] {
             let (mut m, mut f) = (M::default(), Fake::new());
-            let entered = found(&f, 1, 7, &[URI_LIST], version);
+            let entered = found(&f, 1, 7, &["text/uri-list"], version);
             m.enter(&mut f, Some(entered));
             f.current = Some((1, DndAction::Copy));
             m.drop(&mut f);
@@ -869,13 +992,13 @@ mod tests {
         }
         // Off our windows.
         let (mut m, mut f) = (M::default(), Fake::new());
-        let mut entered = found(&f, 1, 7, &[URI_LIST], 3);
+        let mut entered = found(&f, 1, 7, &["text/uri-list"], 3);
         entered.window = None;
         m.enter(&mut f, Some(entered));
         assert_eq!(f.calls(), [Answer(1, false)]);
         // Among other types.
         let (mut m, mut f) = (M::default(), Fake::new());
-        let entered = found(&f, 1, 7, &["text/plain", URI_LIST], 3);
+        let entered = found(&f, 1, 7, &["text/plain", "text/uri-list"], 3);
         m.enter(&mut f, Some(entered));
         assert_eq!(f.calls(), [StartRead(1, 1), Answer(1, true)]);
     }
@@ -883,8 +1006,10 @@ mod tests {
     #[test]
     fn a_removed_seat_ends_its_drag_and_drop() {
         let (mut m, mut f) = hovering();
+        assert!(!f.free(7));
         m.seat_removed(&mut f);
         assert_eq!(f.calls(), [Destroy(1), Send(7, HoverCancelled)]);
+        assert!(f.free(7));
 
         let (mut m, mut f) = hovering();
         m.drop(&mut f);
@@ -965,5 +1090,214 @@ mod tests {
             enter(&mut b, &mut fb, 3, 7);
             assert_eq!(fa.calls(), [StartRead(3, 1), Answer(3, true)]);
         }
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_drop_while_the_hover_read_is_past_its_deadline_is_refused() {
+        // The hover read is still pending (its timeout not yet dispatched) when the drop comes.
+        // Within its deadline the drop is taken.
+        let (mut m, mut f) = (M::default(), Fake::new());
+        enter(&mut m, &mut f, 1, 7);
+        m.drop(&mut f);
+        assert_eq!(f.calls(), [StartRead(1, 1), Answer(1, true), StopRead(1), StartRead(1, 2)]);
+        // Past it, the drop is refused although the offer was accepted, and the window is free.
+        let (mut m, mut f) = (M::default(), Fake::new());
+        enter(&mut m, &mut f, 1, 7);
+        f.expired = true;
+        m.drop(&mut f);
+        m.read_done(&mut f, 1, some(&["/a"]));
+        assert_eq!(f.calls(), [StartRead(1, 1), Answer(1, true), StopRead(1), Destroy(1)]);
+        assert!(f.free(7));
+    }
+
+    #[test]
+    fn a_failed_hover_read_gives_its_window_up_to_another_seat() {
+        // A's hover read fails or times out (both end in `None`) while A stays over window 7.
+        let (mut a, mut fa) = (M::default(), Fake::new());
+        enter(&mut a, &mut fa, 1, 7);
+        a.read_done(&mut fa, 1, None);
+        // B enters window 7 before A leaves, and is accepted.
+        let (mut b, mut fb) = (M::default(), fa.other_seat());
+        fa.clear();
+        enter(&mut b, &mut fb, 2, 7);
+        b.read_done(&mut fb, 1, some(&["/b"]));
+        // A's leave keeps B's claim and sends nothing on 7.
+        a.leave(&mut fa);
+        assert!(!fa.free(7));
+        b.leave(&mut fb);
+        assert!(fa.free(7));
+        assert_eq!(
+            fa.calls(),
+            [StartRead(2, 1), Answer(2, true), Send(7, Hovered(p("/b"))), Send(7, HoverCancelled)]
+        );
+    }
+
+    #[test]
+    fn a_hover_read_ending_after_its_offer_is_gone_sends_nothing_and_no_request() {
+        for current in [None, Some((9, DndAction::Copy))] {
+            for paths in [some(&["/a"]), None] {
+                let (mut m, mut f) = (M::default(), Fake::new());
+                enter(&mut m, &mut f, 1, 7);
+                f.current = current;
+                f.clear();
+                m.read_done(&mut f, 1, paths.clone());
+                // Neither events nor an answer to the stale offer; the window is free.
+                assert_eq!(f.calls(), [], "{current:?} {paths:?}");
+                assert!(f.free(7), "{current:?} {paths:?}");
+                // Its drop is refused without a request against the stale offer.
+                m.drop(&mut f);
+                assert_eq!(f.calls(), [], "{current:?} {paths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_seats_ending_never_releases_the_owners_window() {
+        let (mut a, mut fa) = hovering();
+        let (mut b, mut fb) = (M::default(), fa.other_seat());
+        // B is refused on 7 and ends in each way; A holds 7 throughout.
+        enter(&mut b, &mut fb, 2, 7);
+        b.leave(&mut fb);
+        assert!(!fa.free(7));
+        enter(&mut b, &mut fb, 3, 7);
+        fb.current = Some((3, DndAction::Copy));
+        b.drop(&mut fb);
+        assert!(!fa.free(7));
+        enter(&mut b, &mut fb, 4, 7);
+        b.seat_removed(&mut fb);
+        assert!(!fa.free(7));
+        // A's drop is still taken and concluded, then the window is free.
+        a.drop(&mut fa);
+        a.read_done(&mut fa, 2, some(&["/a"]));
+        assert!(fa.free(7));
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_removed_seat_sends_no_request_to_a_stale_offer() {
+        for current in [None, Some((9, DndAction::Copy))] {
+            // A hover whose read ended after its offer stopped being the seat's.
+            let (mut m, mut f) = (M::default(), Fake::new());
+            enter(&mut m, &mut f, 1, 7);
+            f.current = current;
+            m.read_done(&mut f, 1, some(&["/a"]));
+            f.clear();
+            m.seat_removed(&mut f);
+            assert_eq!(f.calls(), [], "{current:?}");
+            assert!(f.free(7), "{current:?}");
+            // A hovering drag whose offer stopped being the seat's before the seat went.
+            let (mut m, mut f) = hovering();
+            f.current = current;
+            m.seat_removed(&mut f);
+            assert_eq!(f.calls(), [Send(7, HoverCancelled)], "{current:?}");
+            assert!(f.free(7), "{current:?}");
+            // A pending drop, likewise: its read is stopped and its window given up.
+            let (mut m, mut f) = hovering();
+            m.drop(&mut f);
+            f.current = current;
+            f.clear();
+            m.seat_removed(&mut f);
+            assert_eq!(f.calls(), [StopRead(2), Send(7, HoverCancelled)], "{current:?}");
+            assert!(f.free(7), "{current:?}");
+        }
+    }
+
+    /// Seats by number, each with its machine, over one [`Fake`] port.
+    struct Seats {
+        machines: AHashMap<u32, M>,
+        port: Fake,
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_replaced_seat_ends_its_drag_and_drop_before_the_new_one_is_installed() {
+        let hover = hovering();
+        let mut dropping = hovering();
+        dropping.0.drop(&mut dropping.1);
+        dropping.1.clear();
+        let ended = [
+            (hover, vec![Destroy(1), Send(7, HoverCancelled)]),
+            (dropping, vec![StopRead(2), Destroy(1), Send(7, HoverCancelled)]),
+        ];
+        for ((m, f), calls) in ended {
+            assert!(!f.free(7));
+            let mut seats = Seats { machines: [(1, m)].into_iter().collect(), port: f };
+            let new = M { next_read: 100, ..M::default() };
+            replace_seat(
+                &mut seats,
+                |seats| &mut seats.machines,
+                &1,
+                Some(new),
+                |seats, mut old| {
+                    assert!(!seats.machines.contains_key(&1), "the new seat came first");
+                    old.seat_removed(&mut seats.port);
+                },
+            );
+            assert_eq!(seats.port.calls(), calls);
+            assert!(seats.port.free(7));
+            assert_eq!(seats.machines[&1].next_read, 100);
+            // Removed: ended likewise, and nothing installed.
+            let (m, f) = hovering();
+            let mut seats = Seats { machines: [(1, m)].into_iter().collect(), port: f };
+            replace_seat(
+                &mut seats,
+                |seats| &mut seats.machines,
+                &1,
+                None,
+                |seats, mut old| old.seat_removed(&mut seats.port),
+            );
+            assert_eq!(seats.port.calls(), [Destroy(1), Send(7, HoverCancelled)]);
+            assert!(seats.port.free(7));
+            assert!(seats.machines.is_empty());
+        }
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn the_drop_takes_the_reader_maps_answer_on_the_hover_deadline() {
+        // The hover read is a real one in the glue's `Readers`, never dispatched: within its
+        // deadline the drop is taken, past it (its timeout pending) it is refused.
+        for (timeout, taken) in [(read::READ_TIMEOUT, true), (Duration::from_millis(50), false)] {
+            let event_loop = EventLoop::<()>::try_new().unwrap();
+            let (pipe, _writer) = rustix::pipe::pipe().unwrap();
+            let reader = read::watch(&event_loop.handle(), pipe, timeout, |_, _| {}).unwrap();
+            let (mut m, mut f) = (M::default(), Fake::new());
+            enter(&mut m, &mut f, 1, 7);
+            f.readers.insert(1, reader);
+            std::thread::sleep(Duration::from_millis(100));
+            m.drop(&mut f);
+            assert!(f.readers.is_empty());
+            let mut calls = vec![StartRead(1, 1), Answer(1, true), StopRead(1)];
+            calls.push(if taken { StartRead(1, 2) } else { Destroy(1) });
+            assert_eq!(f.calls(), calls, "{timeout:?}");
+        }
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn a_hover_read_ending_before_copy_is_selected_is_taken() {
+        // The read ends before the compositor's action event: the hover is sent.
+        let (mut m, mut f) = (M::default(), Fake::new());
+        enter(&mut m, &mut f, 1, 7);
+        f.current = Some((1, DndAction::empty()));
+        m.read_done(&mut f, 1, some(&["/a"]));
+        assert!(!f.free(7));
+        // Copy is selected, then the drop is taken.
+        f.current = Some((1, DndAction::Copy));
+        m.drop(&mut f);
+        m.read_done(&mut f, 2, some(&["/a"]));
+        assert_eq!(
+            f.calls(),
+            [
+                StartRead(1, 1),
+                Answer(1, true),
+                Send(7, Hovered(p("/a"))),
+                StartRead(1, 2),
+                Send(7, Dropped(p("/a"))),
+                Finish(1),
+                Destroy(1),
+            ]
+        );
     }
 }

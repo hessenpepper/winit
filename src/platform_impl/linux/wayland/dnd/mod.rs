@@ -22,6 +22,11 @@
 //! [`read::READ_TIMEOUT`] and [`read::MAX_LIST_BYTES`]; a list complete only after the deadline is
 //! refused.
 //!
+//! A `wl_data_device` event is the seat's only while it comes from the seat's current data device,
+//! compared by proxy: an event queued by a device since replaced, or of a seat since removed, does
+//! not reach the seat's offers or drag, and an offer it announces is destroyed at once
+//! ([`device::route`]).
+//!
 //! A window is held by its `WindowId` and its `WindowRequests`, and looked up again by both after
 //! each read, so a window closed meanwhile, or another window given the same `WindowId`, gets
 //! nothing. A window takes one seat's drag at a time ([`machine::Claims`], held in
@@ -53,7 +58,7 @@ use crate::platform_impl::wayland::state::WinitState;
 
 use device::{Device, DeviceData, OfferData, Offers};
 use machine::{window_open, Entered, FileEvent, Machine, Port, ReadId, Target, URI_LIST};
-use read::Reader;
+use read::Readers;
 
 pub use machine::Claims;
 
@@ -75,15 +80,17 @@ impl PartialEq for Offer {
     }
 }
 
-/// One seat's data device, its offers, its drag and drop, and their reads. Dropping it ends the
-/// reads and releases the device.
+/// One seat's data device, its offers, its drag and drop, and their reads. Dropping it destroys
+/// the offers it still holds, ends the reads and releases the device; the drag and drop are ended
+/// first by [`WinitState::replace_seat_drop`], which also gives up their windows' claims.
 #[derive(Debug)]
 pub struct SeatDrop {
-    /// Held only to keep the device; dropping it releases the device.
-    _device: Device,
+    /// The seat's current data device: only its events reach the offers and the machine
+    /// ([`device::route`]). Dropping it releases the device.
+    device: Device,
     offers: Offers<WlDataOffer>,
     machine: Machine<Offer, Target>,
-    readers: AHashMap<ReadId, Reader<WinitState>>,
+    readers: Readers<WinitState>,
 }
 
 impl SeatDrop {
@@ -98,11 +105,17 @@ impl SeatDrop {
             DeviceData { seat: seat.id() },
         );
         Self {
-            _device: Device(device),
+            device: Device(device),
             offers: Offers::default(),
             machine: Machine::default(),
-            readers: AHashMap::default(),
+            readers: Readers::default(),
         }
+    }
+}
+
+impl Drop for SeatDrop {
+    fn drop(&mut self) {
+        device::destroy_all(self.offers.clear());
     }
 }
 
@@ -133,18 +146,21 @@ impl WinitState {
         self.data_devices.insert(seat.clone(), seat_drop);
     }
 
-    /// The seat is gone: ends its drag and drop, destroys its offers, then releases its data
-    /// device.
-    pub fn remove_seat_drop(&mut self, seat: &ObjectId) {
-        let Some(mut seat_drop) = self.data_devices.remove(seat) else { return };
-        let mut glue = Glue {
-            state: self,
+    /// Installs `new` as the seat's [`SeatDrop`] (`None` when the seat is removed). The one it
+    /// replaces first ends its drag and drop, giving up their windows, and is then dropped, which
+    /// destroys its offers and releases its data device; the order is [`machine::replace_seat`]'s.
+    pub fn replace_seat_drop(&mut self, seat: &ObjectId, new: Option<SeatDrop>) {
+        machine::replace_seat(
+            self,
+            |state| &mut state.data_devices,
             seat,
-            offers: &mut seat_drop.offers,
-            readers: &mut seat_drop.readers,
-        };
-        seat_drop.machine.seat_removed(&mut glue);
-        device::destroy_all(seat_drop.offers.clear());
+            new,
+            |state, mut old| {
+                let mut glue =
+                    Glue { state, seat, offers: &mut old.offers, readers: &mut old.readers };
+                old.machine.seat_removed(&mut glue);
+            },
+        );
     }
 
     /// The seat's drag offer, as the machine sees it entering.
@@ -161,11 +177,18 @@ impl WinitState {
         })
     }
 
-    /// One `wl_data_device` event of `seat`: the offers are kept up to date first, then the
-    /// machine decides.
-    fn device_event(&mut self, seat: &ObjectId, event: wl_data_device::Event) {
-        let Some(seat_drop) = self.data_devices.get_mut(seat) else { return };
-        device::track(&mut seat_drop.offers, &event);
+    /// One event of `device`, a data device of `seat`: the offers are kept up to date first, then
+    /// the machine decides. An event of a device that is not the seat's current one (the seat
+    /// removed, or replaced since the event was queued) reaches neither ([`device::route`]).
+    fn device_event(
+        &mut self,
+        seat: &ObjectId,
+        device: &WlDataDevice,
+        event: wl_data_device::Event,
+    ) {
+        if !device::route(&mut self.data_devices, seat, device, &event) {
+            return;
+        }
         match event {
             wl_data_device::Event::Enter { surface, .. } => {
                 let entered = self.entered(seat, &surface);
@@ -198,7 +221,7 @@ struct Glue<'a> {
     state: &'a mut WinitState,
     seat: &'a ObjectId,
     offers: &'a mut Offers<WlDataOffer>,
-    readers: &'a mut AHashMap<ReadId, Reader<WinitState>>,
+    readers: &'a mut Readers<WinitState>,
 }
 
 impl Port for Glue<'_> {
@@ -233,7 +256,7 @@ impl Port for Glue<'_> {
             move |state: &mut WinitState, list| {
                 let paths = list.map(decode);
                 state.with_seat_drop(&seat, |machine, glue| {
-                    glue.readers.remove(&read);
+                    glue.readers.finished(read);
                     machine.read_done(glue, read, paths);
                 });
             },
@@ -247,14 +270,12 @@ impl Port for Glue<'_> {
         }
     }
 
-    fn stop_read(&mut self, read: ReadId) {
-        if let Some(reader) = self.readers.remove(&read) {
-            reader.stop();
-        }
+    fn stop_read(&mut self, read: ReadId) -> bool {
+        self.readers.stop(read)
     }
 
     fn drain_read(&mut self, read: ReadId) -> Option<Vec<PathBuf>> {
-        self.readers.remove(&read)?.drain().map(decode)
+        self.readers.drain(read).map(decode)
     }
 
     fn current_offer(&mut self) -> Option<(Offer, DndAction)> {
@@ -315,13 +336,13 @@ impl Dispatch<WlDataDevice, DeviceData> for WinitState {
 
     fn event(
         state: &mut Self,
-        _: &WlDataDevice,
+        device: &WlDataDevice,
         event: wl_data_device::Event,
         data: &DeviceData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.device_event(&data.seat, event);
+        state.device_event(&data.seat, device, event);
     }
 }
 

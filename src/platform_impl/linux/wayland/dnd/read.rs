@@ -4,8 +4,9 @@
 //! the pipe's source reads one chunk per readiness, and [`Reader::drain`] reads only what is already
 //! there. A read ends at EOF, on an error, when the list would pass [`MAX_LIST_BYTES`], or at its
 //! deadline. The deadline is an instant, checked by every path that could complete the read (the
-//! pipe's source and [`Reader::drain`]), so a list whose end arrives after it is refused whichever
-//! path sees the end first. A calloop [`Timer`] set to that same instant, registered in winit's own
+//! pipe's source and [`Reader::drain`], before reading and again at EOF), so a list whose end
+//! arrives after it is refused whichever path sees the end first; [`Reader::stop`] reports whether
+//! it had passed, so that a drop does not take an offer whose hover read is over. A calloop [`Timer`] set to that same instant, registered in winit's own
 //! loop, ends a read whose source sends nothing more. The [`Reader`] removes it with the pipe's
 //! source, so a read that ends and whose `Reader` is dropped (the glue drops it in `done`) leaves no
 //! timer, thread or descriptor behind (held by `an_ended_read_leaves_no_timer_in_the_loop`). The limit: an application that polls winit's
@@ -26,10 +27,13 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ahash::AHashMap;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use tracing::warn;
+
+use super::machine::ReadId;
 
 /// The most a list may hold. A list of a thousand long paths is well under 1 MiB; a source sending
 /// more than this is not sending a file list, and its read is abandoned.
@@ -69,14 +73,25 @@ enum Step {
 }
 
 impl Shared {
-    /// Reads once, at `now`. At or past the deadline it reads nothing and the read is over.
-    fn step(&mut self, now: Instant) -> Step {
-        if now >= self.deadline {
+    /// Whether the read is over by `now`.
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    /// Reads once, asking `now` for the time before the read and again at EOF: at or past the
+    /// deadline it reads nothing, and an EOF seen at or past it (the thread descheduled between the
+    /// check and the read) refuses the list. Held by `an_eof_seen_at_the_deadline_is_refused`.
+    fn step(&mut self, now: impl Fn() -> Instant) -> Step {
+        if self.expired(now()) {
             warn!("The dropped file list was not sent in time");
             return Step::Done(None);
         }
         let mut chunk = [0u8; 16 * 1024];
         match self.file.read(&mut chunk) {
+            Ok(0) if self.expired(now()) => {
+                warn!("The dropped file list was not sent in time");
+                Step::Done(None)
+            },
             Ok(0) => Step::Done(Some(std::mem::take(&mut self.list))),
             Ok(n) if self.list.len() + n <= MAX_LIST_BYTES => {
                 self.list.extend_from_slice(&chunk[..n]);
@@ -142,7 +157,7 @@ pub fn watch<D: 'static>(
         if pipe_done.borrow().is_none() {
             return Ok(PostAction::Remove);
         }
-        let step = shared.borrow_mut().step(Instant::now());
+        let step = shared.borrow_mut().step(Instant::now);
         let Step::Done(list) = step else { return Ok(PostAction::Continue) };
         end(&pipe_done, data, list);
         Ok(PostAction::Remove)
@@ -182,7 +197,7 @@ impl<D: 'static> Reader<D> {
         self.unregister();
         let mut shared = self.shared.borrow_mut();
         loop {
-            match shared.step(Instant::now()) {
+            match shared.step(Instant::now) {
                 Step::More => continue,
                 Step::Blocked => return None,
                 Step::Done(list) => return list,
@@ -190,13 +205,67 @@ impl<D: 'static> Reader<D> {
         }
     }
 
-    /// Ends the read and drops what it read.
-    pub fn stop(self) {}
+    /// Ends the read and drops what it read: `true` when its deadline had passed, though its
+    /// timeout may not have been dispatched yet.
+    pub fn stop(self) -> bool {
+        self.shared.borrow().expired(Instant::now())
+    }
 
     fn unregister(&mut self) {
         for token in self.tokens.drain(..) {
             self.handle.remove(token);
         }
+    }
+}
+
+/// One seat's reads in progress, by [`ReadId`]. The glue's [`Port`](super::machine::Port) reads
+/// go through these operations, and the tests call the same ones.
+///
+/// Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+pub struct Readers<D: 'static>(AHashMap<ReadId, Reader<D>>);
+
+impl<D: 'static> std::fmt::Debug for Readers<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(&self.0).finish()
+    }
+}
+
+impl<D: 'static> Default for Readers<D> {
+    fn default() -> Self {
+        Self(AHashMap::default())
+    }
+}
+
+impl<D: 'static> Readers<D> {
+    pub fn insert(&mut self, read: ReadId, reader: Reader<D>) {
+        self.0.insert(read, reader);
+    }
+
+    /// `read` called its `done`: its reader is dropped, which removes both its sources. Called
+    /// from within `done` itself (held by `a_read_dropped_from_its_own_callback_ends_cleanly`).
+    pub fn finished(&mut self, read: ReadId) {
+        self.0.remove(&read);
+    }
+
+    /// Ends `read` ([`Reader::stop`]): `true` when its deadline had passed. Held, through
+    /// `Machine::drop`, by `the_drop_takes_the_reader_maps_answer_on_the_hover_deadline`.
+    pub fn stop(&mut self, read: ReadId) -> bool {
+        self.0.remove(&read).is_some_and(Reader::stop)
+    }
+
+    /// Ends `read` without waiting ([`Reader::drain`]).
+    pub fn drain(&mut self, read: ReadId) -> Option<Vec<u8>> {
+        self.0.remove(&read)?.drain()
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, read: ReadId) -> bool {
+        self.0.contains_key(&read)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -311,10 +380,111 @@ mod tests {
         drop(writer);
         let now = Instant::now();
         let mut shared = Shared { file: File::from(reader), list: Vec::new(), deadline: now };
-        assert_eq!(shared.step(now), Step::Done(None));
+        assert_eq!(shared.step(|| now), Step::Done(None));
         shared.deadline = now + Duration::from_secs(1);
-        assert_eq!(shared.step(now), Step::More);
-        assert_eq!(shared.step(now), Step::Done(Some(b"file:///a\r\n".to_vec())));
+        assert_eq!(shared.step(|| now), Step::More);
+        assert_eq!(shared.step(|| now), Step::Done(Some(b"file:///a\r\n".to_vec())));
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30.
+    #[test]
+    fn an_eof_seen_at_the_deadline_is_refused() {
+        // The step starts before the deadline; the clock reaches it before the read returns EOF.
+        let (reader, mut writer) = pipe();
+        writer.write_all(b"file:///a\r\n").unwrap();
+        drop(writer);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let mut shared = Shared { file: File::from(reader), list: Vec::new(), deadline };
+        assert_eq!(shared.step(|| start), Step::More);
+        let times = std::cell::Cell::new(0);
+        let clock = || {
+            times.set(times.get() + 1);
+            if times.get() == 1 {
+                start
+            } else {
+                deadline
+            }
+        };
+        assert_eq!(shared.step(clock), Step::Done(None));
+        assert_eq!(times.get(), 2, "the clock is asked again at EOF");
+    }
+
+    #[test]
+    fn stop_tells_whether_the_deadline_had_passed() {
+        // Neither loop is dispatched: the timeout is pending in the second.
+        let (_event_loop, reader, _writer) = watched(READ_TIMEOUT);
+        assert!(!reader.stop());
+        let (_event_loop, reader, _writer) = watched(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(reader.stop());
+    }
+
+    /// A loop's data that owns its read in [`Readers`], as the glue's seat does, and ends it from
+    /// `done` with [`Readers::finished`], as the glue's `done` does.
+    #[derive(Default)]
+    struct Owner {
+        readers: Readers<Owner>,
+        seen: Seen,
+    }
+
+    /// The read's id in its [`Readers`].
+    const READ: ReadId = 1;
+
+    /// Also returns the read's [`Shared`], held weakly: both sources' callbacks hold it, so it is
+    /// gone only once the loop has dropped both.
+    fn owned(
+        timeout: Duration,
+    ) -> (EventLoop<'static, Owner>, Owner, File, std::rc::Weak<RefCell<Shared>>) {
+        let event_loop = EventLoop::<Owner>::try_new().unwrap();
+        let (reader, writer) = pipe();
+        let reader = watch(&event_loop.handle(), reader, timeout, |owner: &mut Owner, list| {
+            // Removes the source being dispatched.
+            owner.readers.finished(READ);
+            owner.seen.push(list);
+        })
+        .unwrap();
+        let shared = Rc::downgrade(&reader.shared);
+        let mut owner = Owner::default();
+        owner.readers.insert(READ, reader);
+        (event_loop, owner, writer, shared)
+    }
+
+    #[test]
+    fn a_read_dropped_from_its_own_callback_ends_cleanly() {
+        // At EOF, through the pipe's source: the list is whole and the deadline far, so only the
+        // pipe can end it, with the list. At the deadline, through the timer: the pipe is empty
+        // and its writer open, so only the timer can end it, with `None`.
+        for (timeout, eof) in [(READ_TIMEOUT, true), (Duration::from_millis(50), false)] {
+            let (mut event_loop, mut owner, mut writer, shared) = owned(timeout);
+            let list = if eof {
+                writer.write_all(b"file:///a\r\n").unwrap();
+                Some(b"file:///a\r\n".to_vec())
+            } else {
+                None
+            };
+            let mut writer = if eof {
+                drop(writer);
+                None
+            } else {
+                Some(writer)
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            while owner.seen.is_empty() && Instant::now() < end {
+                event_loop.dispatch(Some(Duration::from_millis(20)), &mut owner).unwrap();
+            }
+            assert_eq!(owner.seen, std::slice::from_ref(&list), "eof {eof}");
+            assert!(owner.readers.is_empty());
+            assert!(shared.upgrade().is_none(), "a source outlived its reader");
+            // The loop goes on dispatching, and calls nothing more.
+            event_loop.dispatch(Some(Duration::from_millis(100)), &mut owner).unwrap();
+            event_loop.dispatch(Some(Duration::from_millis(100)), &mut owner).unwrap();
+            assert_eq!(owner.seen.len(), 1);
+            // The pipe is closed.
+            if let Some(writer) = &mut writer {
+                assert!(closed(writer));
+            }
+        }
     }
 
     /// Whether anything of the read is still held once its [`Reader`] is dropped: both sources'
@@ -351,7 +521,7 @@ mod tests {
         // Stopped and drained reads: the same `unregister`.
         let (_event_loop, reader, _writer) = watched(READ_TIMEOUT);
         let shared = Rc::downgrade(&reader.shared);
-        reader.stop();
+        assert!(!reader.stop());
         assert!(shared.upgrade().is_none());
         let (_event_loop, reader, _writer) = watched(READ_TIMEOUT);
         let shared = Rc::downgrade(&reader.shared);
@@ -409,7 +579,7 @@ mod tests {
     #[test]
     fn stop_ends_the_read_without_calling_done() {
         let (mut event_loop, reader, mut writer) = watched(Duration::from_millis(50));
-        reader.stop();
+        assert!(!reader.stop());
         assert!(closed(&mut writer));
         let mut seen = Seen::new();
         event_loop.dispatch(Some(Duration::from_millis(150)), &mut seen).unwrap();
