@@ -1,12 +1,10 @@
 //! Reading one offer's `text/uri-list` through the event loop, bounded in time and in size.
 //!
 //! The pipe is set non-blocking here (the glue creates it with `CLOEXEC` alone), so no read ever waits:
-//! the pipe's source reads one chunk per readiness, and [`Reader::drain`] reads only what is already
-//! there. A read ends at EOF, on an error, when the list would pass [`MAX_LIST_BYTES`], or at its
-//! deadline. The deadline is an instant, checked by every path that could complete the read (the
-//! pipe's source and [`Reader::drain`], before reading and again at EOF), so a list whose end
-//! arrives after it is refused whichever path sees the end first; [`Reader::stop`] reports whether
-//! it had passed, so that a drop does not take an offer whose hover read is over. A calloop [`Timer`] set to that same instant, registered in winit's own
+//! the pipe's source reads one chunk per readiness. A read ends at EOF, on an error, when the list
+//! would pass [`MAX_LIST_BYTES`], or at its deadline. The deadline is an instant, checked by the
+//! pipe's source before reading and again at EOF, so a list whose end arrives after it is refused;
+//! [`Reader::stop`] reports whether it had passed. A calloop [`Timer`] set to that same instant, registered in winit's own
 //! loop, ends a read whose source sends nothing more. The [`Reader`] removes it with the pipe's
 //! source, so a read that ends and whose `Reader` is dropped (the glue drops it in `done`) leaves no
 //! timer, thread or descriptor behind (held by `an_ended_read_leaves_no_timer_in_the_loop`). The limit: an application that polls winit's
@@ -15,10 +13,10 @@
 //!
 //! No source callback holds a [`LoopHandle`] (which owns the loop's sources, a cycle that would keep
 //! a stalled read alive after the loop is dropped). The [`Reader`] holds the handle and removes both
-//! sources when it is dropped, drained or stopped, which ends the read; held by the tests below.
+//! sources when it is dropped or stopped, which ends the read; held by the tests below.
 //!
 //! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30; last changed by
-//! claude-opus-5-5 (medium effort, sp-worker), 2026-11-30.
+//! claude-opus-5-5 (medium effort, sp-worker), 2026-12-04.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -125,7 +123,7 @@ fn end<D, F: FnOnce(&mut D, Option<Vec<u8>>)>(
 
 /// Watches `pipe` until its list is complete, then calls `done` with the list, or with `None` when
 /// the read failed, passed [`MAX_LIST_BYTES`] or was not complete within `timeout`. `done` is called
-/// at most once, and never after the [`Reader`] is drained, stopped or dropped. `None` when the
+/// at most once, and never after the [`Reader`] is stopped or dropped. `None` when the
 /// pipe could not be watched (and `done` is never called).
 pub fn watch<D: 'static>(
     handle: &LoopHandle<'static, D>,
@@ -191,20 +189,6 @@ pub fn watch<D: 'static>(
 }
 
 impl<D: 'static> Reader<D> {
-    /// Ends the read without waiting: reads what the pipe holds now and returns the whole list if
-    /// that reaches EOF before the deadline, or `None` if it does not, fails or is too long.
-    pub fn drain(mut self) -> Option<Vec<u8>> {
-        self.unregister();
-        let mut shared = self.shared.borrow_mut();
-        loop {
-            match shared.step(Instant::now) {
-                Step::More => continue,
-                Step::Blocked => return None,
-                Step::Done(list) => return list,
-            }
-        }
-    }
-
     /// Ends the read and drops what it read: `true` when its deadline had passed, though its
     /// timeout may not have been dispatched yet.
     pub fn stop(self) -> bool {
@@ -248,14 +232,9 @@ impl<D: 'static> Readers<D> {
     }
 
     /// Ends `read` ([`Reader::stop`]): `true` when its deadline had passed. Held, through
-    /// `Machine::drop`, by `the_drop_takes_the_reader_maps_answer_on_the_hover_deadline`.
+    /// `Machine::drop`, by `the_drop_stops_the_real_hover_reader_either_side_of_its_deadline`.
     pub fn stop(&mut self, read: ReadId) -> bool {
         self.0.remove(&read).is_some_and(Reader::stop)
-    }
-
-    /// Ends `read` without waiting ([`Reader::drain`]).
-    pub fn drain(&mut self, read: ReadId) -> Option<Vec<u8>> {
-        self.0.remove(&read)?.drain()
     }
 
     #[cfg(test)]
@@ -518,14 +497,10 @@ mod tests {
         assert_eq!(seen, [None]);
         assert!(!outlives_its_reader(reader));
 
-        // Stopped and drained reads: the same `unregister`.
+        // A stopped read: the same `unregister`.
         let (_event_loop, reader, _writer) = watched(READ_TIMEOUT);
         let shared = Rc::downgrade(&reader.shared);
         assert!(!reader.stop());
-        assert!(shared.upgrade().is_none());
-        let (_event_loop, reader, _writer) = watched(READ_TIMEOUT);
-        let shared = Rc::downgrade(&reader.shared);
-        assert_eq!(reader.drain(), None);
         assert!(shared.upgrade().is_none());
     }
 
@@ -549,31 +524,6 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].as_ref().map(Vec::len), Some(MAX_LIST_BYTES));
         assert_eq!(send(MAX_LIST_BYTES + 1), [None]);
-    }
-
-    #[test]
-    fn drain_takes_a_finished_list_and_refuses_an_unfinished_or_late_one() {
-        let (_event_loop, reader, mut writer) = watched(READ_TIMEOUT);
-        writer.write_all(b"file:///a\r\n").unwrap();
-        drop(writer);
-        assert_eq!(reader.drain(), Some(b"file:///a\r\n".to_vec()));
-
-        let (mut event_loop, reader, mut writer) = watched(READ_TIMEOUT);
-        writer.write_all(b"file:///a\r\n").unwrap();
-        // Returns at once with the writer still open: the descriptor does not block.
-        assert_eq!(reader.drain(), None);
-        // The pipe is closed, and `done` is never called after a drain.
-        assert!(closed(&mut writer));
-        let mut seen = Seen::new();
-        event_loop.dispatch(Some(Duration::from_millis(100)), &mut seen).unwrap();
-        assert!(seen.is_empty());
-
-        // The whole list is there, but the deadline has passed: refused.
-        let (_event_loop, reader, mut writer) = watched(Duration::from_millis(50));
-        writer.write_all(b"file:///a\r\n").unwrap();
-        drop(writer);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(reader.drain(), None);
     }
 
     #[test]

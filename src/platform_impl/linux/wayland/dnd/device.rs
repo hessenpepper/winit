@@ -8,8 +8,9 @@
 //! - an announced offer when the next `enter` or `selection` names it or another (the protocol
 //!   names the new offer right after announcing it);
 //! - a selection offer at once (the clipboard is not read through this device);
-//! - the drag's offer at the next `enter`, at `leave` unless it was dropped, and, once dropped, when
-//!   the drop is concluded ([`Offers::concluded`], called by the glue's `destroy`);
+//! - the drag's offer at the next `enter` or at `leave`, unless it was dropped; a dropped offer
+//!   when its drop is concluded ([`Offers::concluded`], called by the glue's `destroy`), even after
+//!   later drags have entered and been dropped (held by `a_dropped_offer_outlives_the_next_enter`);
 //! - every offer when the seat's `SeatDrop` is dropped, at its removal or replacement
 //!   ([`Offers::clear`]);
 //! - an offer announced by a device that is not the seat's current one, at once ([`untracked`]):
@@ -23,7 +24,7 @@
 //! `a_replaced_devices_queued_events_reach_nothing`, the last three through [`route`].
 //!
 //! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30; last changed by
-//! claude-opus-5-5 (medium effort, sp-worker), 2026-11-30.
+//! claude-opus-5-5 (medium effort, sp-worker), 2026-12-04.
 
 use std::sync::Mutex;
 
@@ -33,6 +34,7 @@ use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
 use sctk::reexports::client::protocol::wl_data_offer::{self, WlDataOffer};
 use sctk::reexports::client::{Proxy, WEnum};
 
+use super::machine::Actions;
 use super::SeatDrops;
 
 /// The data device's user data: its seat, by id.
@@ -62,12 +64,17 @@ pub struct OfferData {
 #[derive(Debug)]
 struct OfferInfo {
     mime_types: Vec<String>,
+    source_actions: DndAction,
     selected_action: DndAction,
 }
 
 impl Default for OfferInfo {
     fn default() -> Self {
-        Self { mime_types: Vec::new(), selected_action: DndAction::empty() }
+        Self {
+            mime_types: Vec::new(),
+            source_actions: DndAction::empty(),
+            selected_action: DndAction::empty(),
+        }
     }
 }
 
@@ -77,8 +84,21 @@ impl OfferData {
         let mut inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
         match event {
             wl_data_offer::Event::Offer { mime_type } => inner.mime_types.push(mime_type),
-            wl_data_offer::Event::Action { dnd_action: WEnum::Value(action) } => {
-                inner.selected_action = action
+            // A mask with bits this protocol version does not know keeps the bits it does know.
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                inner.source_actions = match source_actions {
+                    WEnum::Value(actions) => actions,
+                    WEnum::Unknown(raw) => DndAction::from_bits_truncate(raw),
+                }
+            },
+            // A selection that is not a known value is no selection: it never leaves an earlier
+            // copy standing, so the offer is not finished on it (held by
+            // `an_unknown_action_clears_an_earlier_copy`).
+            wl_data_offer::Event::Action { dnd_action } => {
+                inner.selected_action = match dnd_action {
+                    WEnum::Value(action) => action,
+                    WEnum::Unknown(_) => DndAction::empty(),
+                }
             },
             _ => {},
         }
@@ -88,9 +108,11 @@ impl OfferData {
         self.inner.lock().unwrap_or_else(|poison| poison.into_inner()).mime_types.clone()
     }
 
-    /// The action the compositor selected last.
-    pub fn selected_action(&self) -> DndAction {
-        self.inner.lock().unwrap_or_else(|poison| poison.into_inner()).selected_action
+    /// The actions the source offers, as it announced them last, and the action the compositor
+    /// selected last.
+    pub fn actions(&self) -> Actions {
+        let inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
+        Actions { source: inner.source_actions, selected: inner.selected_action }
     }
 }
 
@@ -109,11 +131,16 @@ pub struct Offers<O> {
     /// Announced, not yet named by `enter` or `selection`.
     announced: Vec<O>,
     drag: Option<Dragged<O>>,
+    /// Earlier drags' dropped offers, each kept past the next `enter` until its drop is concluded,
+    /// so that a later drag or drop does not end a drop whose list is still being read. The drop
+    /// code concludes every drop it takes and destroys every one it refuses, so each kept offer
+    /// leaves; they all end with the seat.
+    kept: Vec<O>,
 }
 
 impl<O> Default for Offers<O> {
     fn default() -> Self {
-        Self { announced: Vec::new(), drag: None }
+        Self { announced: Vec::new(), drag: None, kept: Vec::new() }
     }
 }
 
@@ -122,12 +149,21 @@ impl<O: PartialEq> Offers<O> {
         self.announced.push(offer);
     }
 
-    /// A drag entered, with `offer`: every other offer ends.
+    /// A drag entered, with `offer`: every other offer ends, except the last drag's offer when it
+    /// was dropped, which is kept until its drop is concluded.
     pub fn enter(&mut self, offer: Option<O>, serial: u32) -> Vec<O> {
         let mut ended = self.unnamed(offer.as_ref());
-        ended.extend(self.drag.take().map(|drag| drag.offer));
+        match self.drag.take() {
+            Some(drag) if drag.dropped => self.kept.push(drag.offer),
+            drag => ended.extend(drag.map(|drag| drag.offer)),
+        }
         self.drag = offer.map(|offer| Dragged { offer, serial, dropped: false });
         ended
+    }
+
+    /// Whether `offer` is still the seat's: its drag offer, or a dropped offer kept for its drop.
+    pub fn holds(&self, offer: &O) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.offer == *offer) || self.kept.contains(offer)
     }
 
     /// The drag left: its offer ends unless it was dropped, when it ends at [`Self::concluded`].
@@ -154,18 +190,20 @@ impl<O: PartialEq> Offers<O> {
         ended
     }
 
-    /// `offer` was destroyed by the drop code: no longer the seat's drag offer.
+    /// `offer` was destroyed by the drop code: no longer the seat's drag offer or kept drop.
     pub fn concluded(&mut self, offer: &O) -> Option<O> {
         if self.drag.as_ref().is_some_and(|drag| drag.offer == *offer) {
             return self.drag.take().map(|drag| drag.offer);
         }
-        None
+        let at = self.kept.iter().position(|kept| kept == offer)?;
+        Some(self.kept.remove(at))
     }
 
     /// The seat is gone: every offer ends.
     pub fn clear(&mut self) -> Vec<O> {
         let mut ended = std::mem::take(&mut self.announced);
         ended.extend(self.drag.take().map(|drag| drag.offer));
+        ended.append(&mut self.kept);
         ended
     }
 
@@ -182,7 +220,7 @@ impl<O: PartialEq> Offers<O> {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.announced.is_empty() && self.drag.is_none()
+        self.announced.is_empty() && self.drag.is_none() && self.kept.is_empty()
     }
 }
 
@@ -319,6 +357,72 @@ mod tests {
         let mut ids: Vec<u32> = ended.iter().map(|offer| offer.0).collect();
         ids.sort_unstable();
         assert_eq!(ids, (1..=next).collect::<Vec<_>>());
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-12-04.
+    #[test]
+    fn an_offer_records_its_source_and_selected_actions_apart() {
+        let data = OfferData::default();
+        assert_eq!(data.actions(), Actions::NONE);
+        let source = DndAction::Copy | DndAction::Move | DndAction::Ask;
+        data.record(wl_data_offer::Event::SourceActions { source_actions: WEnum::Value(source) });
+        data.record(wl_data_offer::Event::Action { dnd_action: WEnum::Value(DndAction::Move) });
+        assert_eq!(data.actions(), Actions { source, selected: DndAction::Move });
+        // A later selection replaces the selected action only.
+        data.record(wl_data_offer::Event::Action { dnd_action: WEnum::Value(DndAction::Copy) });
+        assert_eq!(data.actions(), Actions { source, selected: DndAction::Copy });
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-12-04.
+    #[test]
+    fn an_unknown_action_clears_an_earlier_copy() {
+        let data = OfferData::default();
+        let source = DndAction::Copy | DndAction::Move;
+        data.record(wl_data_offer::Event::SourceActions { source_actions: WEnum::Value(source) });
+        data.record(wl_data_offer::Event::Action { dnd_action: WEnum::Value(DndAction::Copy) });
+        assert!(super::super::machine::finish_allowed(data.actions()));
+        // An action this version does not know: no selection, so no finish.
+        data.record(wl_data_offer::Event::Action { dnd_action: WEnum::Unknown(8) });
+        assert_eq!(data.actions(), Actions { source, selected: DndAction::empty() });
+        assert!(!super::super::machine::finish_allowed(data.actions()));
+        // A source mask with an unknown bit keeps the bits it knows.
+        data.record(wl_data_offer::Event::SourceActions { source_actions: WEnum::Unknown(1 | 8) });
+        assert_eq!(data.actions().source, DndAction::Copy);
+    }
+
+    // Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-12-04.
+    #[test]
+    fn a_dropped_offer_outlives_the_next_enter() {
+        let mut offers = Offers::default();
+        offers.announced(Fake(1));
+        assert!(offers.enter(Some(Fake(1)), 1).is_empty());
+        offers.dropped();
+        assert!(offers.leave().is_empty());
+        // The next drag enters while the drop is read: the dropped offer is kept.
+        offers.announced(Fake(2));
+        assert!(offers.enter(Some(Fake(2)), 2).is_empty());
+        assert!(offers.holds(&Fake(1)) && offers.holds(&Fake(2)));
+        assert!(!offers.holds(&Fake(3)));
+        // Concluding the drop ends it and keeps the new drag.
+        assert_eq!(offers.concluded(&Fake(1)), Some(Fake(1)));
+        assert!(!offers.holds(&Fake(1)));
+        assert_eq!(offers.drag().map(|drag| drag.serial), Some(2));
+        // A drag that was not dropped still ends at the next enter.
+        offers.announced(Fake(3));
+        assert_eq!(offers.enter(Some(Fake(3)), 3), [Fake(2)]);
+        // Two drops kept at once (a second drop while the first is read): each is kept until its
+        // own drop is concluded, in any order, and the rest end with the seat.
+        offers.dropped();
+        offers.announced(Fake(4));
+        assert!(offers.enter(Some(Fake(4)), 4).is_empty());
+        offers.dropped();
+        offers.announced(Fake(5));
+        assert!(offers.enter(Some(Fake(5)), 5).is_empty());
+        assert!(offers.holds(&Fake(3)) && offers.holds(&Fake(4)) && offers.holds(&Fake(5)));
+        assert_eq!(offers.concluded(&Fake(4)), Some(Fake(4)));
+        assert!(offers.holds(&Fake(3)) && !offers.holds(&Fake(4)));
+        assert_eq!(offers.clear(), [Fake(5), Fake(3)]);
+        assert!(offers.is_empty());
     }
 
     #[test]
@@ -529,13 +633,19 @@ mod tests {
             queue.blocking_dispatch(&mut probe).unwrap();
         }
         assert_eq!(probe.data.len(), 3 * CYCLES as usize);
-        // Only the last drop's offer is still held, waiting for the drop code to conclude it.
-        assert_eq!(alive(&probe), 1, "offers whose data outlived them");
+        // Only the drops' offers are still held, waiting for the drop code (absent here) to
+        // conclude them: the last as the drag's, every earlier one kept past the next enter.
+        assert_eq!(alive(&probe), CYCLES as usize, "offers whose data outlived them");
         let offers = probe.offers(&seat);
         let dropped = offers.drag().map(|drag| drag.offer.clone()).unwrap();
+        let kept = offers.kept.clone();
+        assert_eq!(kept.len(), CYCLES as usize - 1);
         assert_eq!(dropped.data::<OfferData>().unwrap().mime_types(), ["text/uri-list"]);
         destroy_all(offers.concluded(&dropped).into_iter().collect());
-        drop(dropped);
+        for offer in &kept {
+            destroy_all(offers.concluded(offer).into_iter().collect());
+        }
+        drop((dropped, kept));
         assert!(probe.offers(&seat).is_empty());
         let alive = alive(&probe);
         assert_eq!(alive, 0, "offers whose data outlived them");

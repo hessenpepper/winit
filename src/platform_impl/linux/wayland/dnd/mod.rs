@@ -14,11 +14,24 @@
 //! - for a drop that is refused or names no file, `HoveredFileCancelled` when `HoveredFile` was sent,
 //!   and no `DroppedFile` (Windows' refused `Drop`).
 //!
-//! Only the copy action is accepted, as the Windows handler does: the offer is answered with
-//! `set_actions(copy, copy)`, a drop whose selected action is not copy delivers nothing, and offers
-//! of protocol versions 1 and 2, which cannot negotiate an action, are refused (X11 accepts with
-//! `XdndActionPrivate` instead). The list is read from the offer on enter and again on drop; the
-//! dropped paths never come from what enter read. Reads never block the loop and are bounded by
+//! A drop never asks its source to move or delete what is dropped. As the Windows handler checks
+//! that the source allows a copy and answers copy itself, the offer is answered with
+//! `set_actions(copy, copy)`, and a drop the compositor delivers, of an offer we last answered
+//! with `text/uri-list`, is taken when the source offers copy among its actions, whatever the
+//! compositor selected ([`machine::drop_allowed`]). The offer is finished only when the action
+//! selected at the drop is copy ([`machine::finish_allowed`], decided at the drop and never read
+//! again); otherwise the paths are delivered and the offer destroyed
+//! without finishing it: the protocol lets a source delete its data on `dnd_finished` with move,
+//! which only `finish` brings, and finishing none or ask is a protocol error. Both decisions are
+//! held by `a_drop_is_taken_when_the_source_offers_copy_whatever_is_selected`; what a compositor
+//! then tells the source is its own, unchecked here. A drag the compositor cancels without a drop
+//! reaches none of this. Offers of protocol versions 1 and 2, which cannot negotiate an action, are
+//! refused (X11 accepts with `XdndActionPrivate` instead). Every refused drop is logged with its
+//! reason (`warn!`, target `winit::...::dnd::machine`); which log shows it is the application's
+//! (unchecked here).
+//!
+//! The list is read from the offer on enter and again on drop; the dropped paths never come from
+//! what enter read. Reads never block the loop and are bounded by
 //! [`read::READ_TIMEOUT`] and [`read::MAX_LIST_BYTES`]; a list complete only after the deadline is
 //! refused.
 //!
@@ -35,7 +48,7 @@
 //! at a time, so neither can see a second drag; Wayland has one per seat.
 //!
 //! Model: claude-opus-5-5 (medium effort, sp-worker) -- designed and written, 2026-11-30; last changed by
-//! claude-opus-5-5 (medium effort, sp-worker), 2026-11-30.
+//! claude-opus-5-5 (medium effort, sp-worker), 2026-12-04.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
@@ -57,7 +70,7 @@ use crate::event::WindowEvent;
 use crate::platform_impl::wayland::state::WinitState;
 
 use device::{Device, DeviceData, OfferData, Offers};
-use machine::{window_open, Entered, FileEvent, Machine, Port, ReadId, Target, URI_LIST};
+use machine::{window_open, Actions, Entered, FileEvent, Machine, Port, ReadId, Target, URI_LIST};
 use read::Readers;
 
 pub use machine::Claims;
@@ -274,17 +287,11 @@ impl Port for Glue<'_> {
         self.readers.stop(read)
     }
 
-    fn drain_read(&mut self, read: ReadId) -> Option<Vec<PathBuf>> {
-        self.readers.drain(read).map(decode)
-    }
-
-    fn current_offer(&mut self) -> Option<(Offer, DndAction)> {
-        let dragged = self.offers.drag()?;
-        let action = dragged
-            .offer
-            .data::<OfferData>()
-            .map_or(DndAction::empty(), OfferData::selected_action);
-        Some((Offer { proxy: dragged.offer.clone(), serial: dragged.serial }, action))
+    fn offer_actions(&mut self, offer: &Offer) -> Option<Actions> {
+        if !self.offers.holds(&offer.proxy) {
+            return None;
+        }
+        Some(offer.proxy.data::<OfferData>().map_or(Actions::NONE, OfferData::actions))
     }
 
     fn window_open(&mut self, window: &Target) -> bool {
